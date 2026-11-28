@@ -60,11 +60,11 @@ impl DataSourceHandler for WinitState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlDataSource,
+        source: &WlDataSource,
         mime: String,
         fd: WritePipe,
     ) {
-        let Some(data) = self.dnd_state.send_drag_data_mut() else {
+        let Some(data) = self.dnd_state.source_mut(source).map(|drag| drag.data()) else {
             // TODO: Is there a way to explicitly express that the data was not sent?
             return;
         };
@@ -114,8 +114,8 @@ impl DataSourceHandler for WinitState {
         });
     }
 
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {
-        let Some(current_drag) = self.dnd_state.send_drag() else {
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        let Some(current_drag) = self.dnd_state.take_source(source) else {
             return;
         };
 
@@ -126,7 +126,12 @@ impl DataSourceHandler for WinitState {
     }
 
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {
-        let Some(current_drag) = self.dnd_state.send_drag() else {
+        // The button was released, but the peer can still fail or cancel.
+        // A move must keep its source intact until wl_data_offer.finish.
+    }
+
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        let Some(current_drag) = self.dnd_state.take_source(source) else {
             return;
         };
 
@@ -143,23 +148,16 @@ impl DataSourceHandler for WinitState {
         );
     }
 
-    fn dnd_finished(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
-    ) {
-        self.dnd_state.clear_send_drag();
-    }
-
     fn action(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlDataSource,
+        source: &WlDataSource,
         action: WlDndAction,
     ) {
-        self.dnd_state.set_target_drag_action(action);
+        if let Some(drag) = self.dnd_state.source_mut(source) {
+            drag.selected_action = action;
+        }
     }
 }
 
@@ -467,6 +465,9 @@ impl DataOffer {
     }
 
     pub(crate) fn set_actions(&self, action_set: &[DndAction]) -> bool {
+        if self.version() < 3 {
+            return action_set.contains(&DndAction::Copy);
+        }
         let preferred_action = action_set.iter().find_map(|winit| {
             let wl = dnd_action_winit_to_wl(*winit);
             self.available_actions.intersects(wl).then_some(wl)
@@ -524,13 +525,13 @@ pub struct DragSource {
     ///
     /// This is stored internally, as if this source is dropped then the
     /// drag operation will be cancelled.
-    _data_source: SctkDragSource,
+    data_source: SctkDragSource,
     /// The supplied [`DataTransferSend`].
     pub(crate) data: Box<dyn DataTransferSend>,
     pub(crate) selected_action: WlDndAction,
     pub(crate) window_id: WindowId,
     /// (Optionally) an icon for the drag-and-drop operation.
-    _icon: Option<WlSurface>,
+    icon: Option<WlSurface>,
 }
 
 impl DragSource {
@@ -543,11 +544,11 @@ impl DragSource {
     ) -> Self {
         Self {
             data_transfer_id,
-            _data_source: data_source,
+            data_source,
             data,
             selected_action: WlDndAction::None,
             window_id,
-            _icon: icon,
+            icon,
         }
     }
 
@@ -557,14 +558,50 @@ impl DragSource {
     }
 }
 
+impl Drop for DragSource {
+    fn drop(&mut self) {
+        if let Some(icon) = self.icon.take() {
+            icon.destroy();
+        }
+    }
+}
+
 /// The current state of an in-progress drag-and-drop operation.
 #[derive(Debug, Default)]
 pub struct DndState {
     receive_drag: Option<DataOffer>,
+    // wl_data_device.drop is queued before ApplicationHandler runs. Keep
+    // these offers usable throughout that callback, even if a leave or
+    // another enter arrived in the same Wayland dispatch batch.
+    dropped: Vec<(DataOffer, bool)>,
     send_drag: Option<DragSource>,
 }
 
 impl DndState {
+    pub(crate) fn offer(&self, id: DataTransferId) -> Option<&DataOffer> {
+        self.receive_drag
+            .as_ref()
+            .filter(|o| o.transfer_id() == id)
+            .or_else(|| self.dropped.iter().find(|(o, _)| o.transfer_id() == id).map(|(o, _)| o))
+    }
+
+    pub(crate) fn dropped_acceptance(&mut self, id: DataTransferId) -> Option<&mut bool> {
+        self.dropped
+            .iter_mut()
+            .find(|(offer, _)| offer.transfer_id() == id)
+            .map(|(_, accepted)| accepted)
+    }
+
+    pub(crate) fn finish_drop(&mut self, id: DataTransferId) {
+        if let Some(index) = self.dropped.iter().position(|(offer, _)| offer.transfer_id() == id) {
+            let (offer, accepted) = self.dropped.swap_remove(index);
+            if accepted && offer.version() >= 3 {
+                offer.finish();
+            }
+            offer.destroy();
+        }
+    }
+
     pub(crate) fn receive_drag(&self) -> Option<&DataOffer> {
         self.receive_drag.as_ref()
     }
@@ -573,24 +610,13 @@ impl DndState {
         self.send_drag = Some(source);
     }
 
-    pub(crate) fn send_drag(&self) -> Option<&DragSource> {
-        self.send_drag.as_ref()
+    fn source_mut(&mut self, source: &WlDataSource) -> Option<&mut DragSource> {
+        self.send_drag.as_mut().filter(|drag| drag.data_source.inner() == source)
     }
 
-    pub(crate) fn set_target_drag_action(&mut self, action: WlDndAction) {
-        if let Some(source) = &mut self.send_drag {
-            source.selected_action = action;
-        }
-    }
-
-    /// Returns `true` if a drag operation was in progress, `false` if no drag operation was in
-    /// progress.
-    pub(crate) fn clear_send_drag(&mut self) -> bool {
-        self.send_drag.take().is_some()
-    }
-
-    pub(crate) fn send_drag_data_mut(&mut self) -> Option<&mut dyn DataTransferSend> {
-        self.send_drag.as_mut().map(|send| send.data())
+    fn take_source(&mut self, source: &WlDataSource) -> Option<DragSource> {
+        self.source_mut(source)?;
+        self.send_drag.take()
     }
 }
 
@@ -602,11 +628,12 @@ impl DataOfferHandler for WinitState {
         offer: &mut DragOffer,
         actions: WlDndAction,
     ) {
-        let _ = actions;
-        let _ = offer;
-        let _ = qh;
-        let _ = conn;
-        // Not implemented, but required for `DataDeviceHandler`.
+        let _ = (conn, qh);
+        if let Some(current) =
+            self.dnd_state.receive_drag.as_mut().filter(|current| &current.data == offer.inner())
+        {
+            current.available_actions = actions;
+        }
     }
 
     fn selected_action(
@@ -678,26 +705,15 @@ impl DataDeviceHandler for WinitState {
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, data_device: &WlDataDevice) {
-        let Some(data) = data_device.data::<DataDeviceData>() else {
-            return;
-        };
-
-        if let Some(current_drag) = self.dnd_state.receive_drag() {
+        if let Some(offer) =
+            self.dnd_state.receive_drag.take_if(|offer| offer.data_device_id == data_device.id())
+        {
+            // SCTK destroys undropped offers on leave. Finishing a drag
+            // that is still in flight is a Wayland protocol error.
             self.events_sink.push_window_event(
-                WindowEvent::DragLeft { id: current_drag.transfer_id() },
-                current_drag.window_id(),
+                WindowEvent::DragLeft { id: offer.transfer_id() },
+                offer.window_id(),
             );
-
-            if let Some(receive_drag) = self.dnd_state.receive_drag.take() {
-                receive_drag.finish();
-            }
-        }
-
-        if let Some(drag) = data.drag_offer() {
-            drag.destroy();
-        }
-        if let Some(selection) = data.selection_offer() {
-            selection.destroy();
         }
     }
 
@@ -790,15 +806,8 @@ impl DataDeviceHandler for WinitState {
             window_id,
         );
 
-        if let Some(receive_drag) = self.dnd_state.receive_drag.take() {
-            receive_drag.finish();
-        }
-
-        if let Some(drag) = data.drag_offer() {
-            drag.destroy();
-        }
-        if let Some(selection) = data.selection_offer() {
-            selection.destroy();
+        if let Some(offer) = self.dnd_state.receive_drag.take() {
+            self.dnd_state.dropped.push((offer, proposed_action.is_some()));
         }
     }
 }

@@ -461,6 +461,13 @@ impl EventLoop {
         });
         for event in buffer_sink.drain() {
             match event {
+                Event::WindowEvent {
+                    window_id,
+                    event: event @ WindowEvent::DragDropped { id, .. },
+                } => {
+                    app.window_event(&self.active_event_loop, window_id, event);
+                    self.with_state(|state| state.dnd_state.finish_drop(id));
+                },
                 Event::WindowEvent { window_id, event } => {
                     app.window_event(&self.active_event_loop, window_id, event)
                 },
@@ -788,13 +795,9 @@ impl RootActiveEventLoop for ActiveEventLoop {
         type_: &dyn TransferType,
     ) -> Result<AsyncRequestSerial, TransferError> {
         let state = self.state.borrow_mut();
-        let Some(current_drag) = state.dnd_state.receive_drag() else {
+        let Some(current_drag) = state.dnd_state.offer(id) else {
             return Err(TransferError::Failed);
         };
-
-        if current_drag.transfer_id() != id {
-            return Err(TransferError::UnknownTransfer(id));
-        }
 
         let Some(mime_type) = current_drag.find_type_dyn(type_) else {
             return Err(TransferError::Failed);
@@ -849,13 +852,9 @@ impl RootActiveEventLoop for ActiveEventLoop {
 
     fn data_transfer(&self, id: DataTransferId) -> Result<Box<dyn DataTransfer>, TransferError> {
         let state = self.state.borrow();
-        let Some(state) = state.dnd_state.receive_drag() else {
+        let Some(state) = state.dnd_state.offer(id) else {
             return Err(TransferError::Failed);
         };
-
-        if state.transfer_id() != id {
-            return Err(TransferError::UnknownTransfer(id));
-        }
 
         Ok(Box::new(state.clone()))
     }
@@ -865,7 +864,13 @@ impl RootActiveEventLoop for ActiveEventLoop {
         id: DataTransferId,
         actions: &[DndAction],
     ) -> Result<(), TransferError> {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        if let Some(accepted) = state.dnd_state.dropped_acceptance(id) {
+            // The application can reject the actual insertion, e.g. when its
+            // destination widget disappeared after the last motion.
+            *accepted &= !actions.is_empty();
+            return Ok(());
+        }
         let Some(state) = state.dnd_state.receive_drag() else {
             return Err(TransferError::UnknownTransfer(id));
         };
