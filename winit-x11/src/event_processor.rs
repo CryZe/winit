@@ -14,7 +14,6 @@ use winit_core::event::{
     MouseScrollDelta, PointerKind, PointerSource, RawKeyEvent, SurfaceSizeWriter, TouchPhase,
     WindowEvent,
 };
-use winit_core::event_loop::DndAction;
 use winit_core::keyboard::ModifiersState;
 use winit_core::window::WindowId;
 use x11_dl::xinput2::{
@@ -34,7 +33,8 @@ use x11rb::x11_utils::{ExtensionInformation, Serialize};
 use xkbcommon_dl::xkb_mod_mask_t;
 
 use crate::atoms::*;
-use crate::dnd::{DndState, SelectionType};
+use crate::dnd::{SelectionType, atom_action};
+use crate::drag_source::Completion;
 use crate::event_loop::{
     ALL_DEVICES, ActiveEventLoop, CookieResultExt, Device, DeviceInfo, DeviceType,
     ScrollOrientation, mkdid, mkwid,
@@ -144,7 +144,51 @@ impl EventProcessor {
         }
     }
 
+    pub(crate) fn expire_drag(&mut self, app: &mut dyn ApplicationHandler) {
+        if self
+            .target
+            .drag_source
+            .get_mut()
+            .as_ref()
+            .and_then(|s| s.remaining(std::time::Instant::now()))
+            == Some(std::time::Duration::ZERO)
+        {
+            self.finish_source(app, Completion::Canceled);
+        }
+    }
+
+    fn finish_source(&mut self, app: &mut dyn ApplicationHandler, completion: Completion) {
+        if let Some(source) = self.target.drag_source.get_mut().take() {
+            let window = mkwid(source.window);
+            let id = source.id;
+            drop(source);
+            let event = match completion {
+                Completion::Dropped(action) => WindowEvent::OutgoingDragDropped { id, action },
+                Completion::Canceled => WindowEvent::OutgoingDragCanceled { id },
+            };
+            app.window_event(&self.target, window, event);
+        }
+    }
+
     fn process_xevent(&mut self, xev: &mut XEvent, app: &mut dyn ApplicationHandler) {
+        if let Some(source) = self.target.drag_source.get_mut().as_mut() {
+            use crate::drag_source::Handled;
+            match source.event(xev) {
+                Ok(Handled::No) => (),
+                Ok(Handled::Yes) => return,
+                Ok(Handled::Finished(action)) => {
+                    self.finish_source(app, action);
+                    if xev.get_type() != xlib::DestroyNotify {
+                        return;
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!("X11 drag interrupted: {error}");
+                    self.finish_source(app, Completion::Canceled);
+                    return;
+                },
+            }
+        }
         let event_type = xev.get_type();
 
         // If we have IME disabled, don't try to `filter_event`, since only IME can consume them
@@ -233,6 +277,27 @@ impl EventProcessor {
 
                 let evtype = xev.evtype();
 
+                if let Some(source) =
+                    self.target.drag_source.get_mut().as_mut().filter(|_| {
+                        matches!(evtype, xinput2::XI_Motion | xinput2::XI_ButtonRelease)
+                    })
+                {
+                    // SAFETY: Both XI2 event types carry XIDeviceEvent.
+                    let pointer = unsafe { xev.as_event() };
+                    match source.pointer_event(evtype, pointer) {
+                        Ok(crate::drag_source::Handled::No) => (),
+                        Ok(crate::drag_source::Handled::Yes) => return,
+                        Ok(crate::drag_source::Handled::Finished(action)) => {
+                            self.finish_source(app, action);
+                            return;
+                        },
+                        Err(error) => {
+                            tracing::warn!("Lost XDND pointer: {error}");
+                            self.finish_source(app, Completion::Canceled);
+                            return;
+                        },
+                    }
+                }
                 match evtype {
                     ty @ xinput2::XI_ButtonPress | ty @ xinput2::XI_ButtonRelease => {
                         let state = if ty == xinput2::XI_ButtonPress {
@@ -242,6 +307,11 @@ impl EventProcessor {
                         };
 
                         let xev: &XIDeviceEvent = unsafe { xev.as_event() };
+                        if xev.detail == 1 {
+                            self.target.drag_pointer.set(
+                                (state == ElementState::Pressed).then_some(xev.deviceid as u16),
+                            );
+                        }
                         self.update_mods_from_xinput2_event(&xev.mods, &xev.group, false, app);
                         self.xinput2_button_input(xev, state, app);
                     },
@@ -516,52 +586,38 @@ impl EventProcessor {
 
             // Cautiously limit the scope of the `dnd` lock so we don't rely on `app.window_event`
             // never contending the lock.
+            let proposed = atom_action(atoms, xev.data.get_long(4) as u32);
             let transfer_id = {
-                let dnd = self.target.dnd.borrow();
-                let Some(state) = dnd.state() else {
+                let mut dnd = self.target.dnd.borrow_mut();
+                let Some(state) = dnd.state_mut() else {
                     return;
                 };
-                // By our own state flow, `state` should never be `None` at this point.
-                let version = state.version;
-
-                let time = if version == 0 {
-                    // In version 0, time isn't specified
-                    x11rb::CURRENT_TIME
-                } else {
-                    xev.data.get_long(3) as xproto::Timestamp
-                };
-
-                // Log this timestamp.
-                self.target.xconn.set_timestamp(time);
-
-                unsafe {
-                    dnd.send_status(
-                        window,
-                        source_window,
-                        if state.accepted { DndState::Accepted } else { DndState::Rejected },
-                    )
-                    .expect("Failed to send `XdndStatus` message.");
+                if state.source_window != source_window {
+                    return;
                 }
-
+                state.proposed = proposed;
+                self.target.xconn.set_timestamp(xev.data.get_long(3) as u32);
                 state.transfer_id
             };
-
             app.window_event(&self.target, window_id, WindowEvent::DragPosition {
                 id: transfer_id,
                 position: PhysicalPosition::new(coords.dst_x as f64, coords.dst_y as f64),
-                // `Copy` is the default. Other actions are possible in X11, but the specification
-                // does not properly explain how to implement them (only giving a vague description
-                // of `XdndMove`). For simplicity's sake, we simply do not implement non-copy drag
-                // on X11.
-                // See https://www.freedesktop.org/wiki/Specifications/XDND/
-                proposed_action: Some(DndAction::Copy),
+                proposed_action: proposed,
             });
+            // Only answer after the application has hit-tested this position.
+            let dnd = self.target.dnd.borrow();
+            if let Some(state) = dnd.state() {
+                if let Err(error) = dnd.send_status(window, source_window, state.selected_action())
+                {
+                    tracing::warn!("Could not report XDND status: {error}");
+                }
+            }
 
             return;
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
-            let (source_window, transfer_id) = {
+            let (source_window, transfer_id, proposed_action) = {
                 let dnd = self.target.dnd.borrow();
                 let Some(state) = dnd.state() else {
                     warn!("Received `XdndDrop` without `XdndEnter`");
@@ -569,24 +625,13 @@ impl EventProcessor {
                 };
                 let source_window = state.source_window;
 
-                (source_window, state.transfer_id)
+                (source_window, state.transfer_id, state.selected_action())
             };
 
-            app.window_event(
-                &self.target,
-                window_id,
-                // TODO
-                WindowEvent::DragDropped {
-                    id: transfer_id,
-                    // `Copy` is the default. Other actions are possible in X11, but the
-                    // specification does not properly explain how to implement
-                    // them (only giving a vague description of `XdndMove`). For
-                    // simplicity's sake, we simply do not implement non-copy drag
-                    // on X11.
-                    // See https://www.freedesktop.org/wiki/Specifications/XDND/
-                    proposed_action: Some(DndAction::Copy),
-                },
-            );
+            app.window_event(&self.target, window_id, WindowEvent::DragDropped {
+                id: transfer_id,
+                proposed_action,
+            });
 
             let mut dnd = self.target.dnd.borrow_mut();
 

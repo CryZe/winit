@@ -373,6 +373,7 @@ pub enum DndAction {
     ///
     /// # Platforms
     ///
+    /// - X11
     /// - Wayland
     /// - macOS
     /// - Windows

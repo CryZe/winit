@@ -89,6 +89,10 @@ atom_manager! {
     XdndPosition,
     XdndStatus,
     XdndActionCopy,
+    XdndActionMove,
+    XdndActionList,
+    XdndProxy,
+    TARGETS,
     XdndSelection,
     XdndFinished,
     XdndTypeList,
@@ -121,7 +125,6 @@ atom_manager! {
     ImageXIcon: b"image/x-icon",
     ImageRaw: b"image/x-panasonic-raw",
 
-    None: b"None",
 
     // Miscellaneous Atoms
     _GTK_THEME_VARIANT,

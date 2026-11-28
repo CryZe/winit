@@ -6,20 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use winit_core::data_transfer::{DataTransfer, DataTransferId, TransferType, TypeHint, TypedData};
-use winit_core::event_loop::AsyncRequestSerial;
+use winit_core::event_loop::{AsyncRequestSerial, DndAction};
 use x11rb::protocol::xproto::{self, ConnectionExt};
 
-use crate::atoms::AtomName::None as DndNone;
 use crate::atoms::*;
 use crate::event_loop::{CookieResultExt, X11Error};
 use crate::xdisplay::XConnection;
 use crate::{XWindow, util};
-
-#[derive(Debug, Clone, Copy)]
-pub enum DndState {
-    Accepted,
-    Rejected,
-}
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -115,25 +108,34 @@ pub struct DragState {
     // Populated by `fetch_data_transfer`
     pub pending_fetch_types: VecDeque<(AsyncRequestSerial, SelectionType)>,
     pub finished: Option<(XWindow, XWindow)>,
-    /// Whether the drag operation is accepted (or `None` if the user never indicated that it's
-    /// accepted or rejected)
-    // Populated by `Window::accept_drag`/`Window::reject_drag`.
-    pub accepted: bool,
+    /// The target's preferences and the source's most recent position proposal.
+    pub actions: Vec<DndAction>,
+    pub proposed: Option<DndAction>,
+}
+
+impl DragState {
+    pub fn selected_action(&self) -> Option<DndAction> {
+        self.proposed.filter(|a| self.actions.contains(a)).or_else(|| self.actions.first().copied())
+    }
+}
+
+pub(crate) fn next_transfer_id() -> DataTransferId {
+    static NEXT_ID: AtomicI64 = AtomicI64::new(0);
+    DataTransferId::from_raw(NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Default for DragState {
     fn default() -> Self {
-        static DATA_TRANSFER_ID: AtomicI64 = AtomicI64::new(0);
-
         Self {
             version: Default::default(),
-            transfer_id: DataTransferId::from_raw(DATA_TRANSFER_ID.fetch_add(1, Ordering::Relaxed)),
+            transfer_id: next_transfer_id(),
             types: Default::default(),
             source_window: Default::default(),
             target_window: Default::default(),
             pending_fetch_types: Default::default(),
             finished: None,
-            accepted: Default::default(),
+            actions: Vec::new(),
+            proposed: None,
         }
     }
 }
@@ -283,8 +285,12 @@ impl Dnd {
                 "Drag-and-drop state was not initialized (called `send_finished` before XdndEnter",
             ));
         };
-        let (accepted, action) =
-            if state.accepted { (1, atoms[XdndActionCopy]) } else { (0, atoms[DndNone]) };
+        let action = if state.version >= 5 {
+            state.selected_action().and_then(|a| action_atom(atoms, a))
+        } else {
+            None
+        };
+        let (accepted, action) = (u32::from(action.is_some()), action.unwrap_or(0));
         self.xconn
             .send_client_msg(target_window, target_window, atoms[XdndFinished] as _, None, [
                 this_window,
@@ -325,17 +331,17 @@ impl Dnd {
             .expect_then_ignore_error("Failed to send XdndSelection event")
     }
 
-    pub unsafe fn send_status(
+    pub fn send_status(
         &self,
         this_window: xproto::Window,
         target_window: xproto::Window,
-        status: DndState,
+        action: Option<DndAction>,
     ) -> Result<(), X11Error> {
         let atoms = self.xconn.atoms();
-        let (accepted, action) = match status {
-            DndState::Accepted => (1, atoms[XdndActionCopy]),
-            DndState::Rejected => (0, atoms[DndNone]),
-        };
+        let action = action.and_then(|action| action_atom(atoms, action));
+        // Bit 1 requests continued position updates, including movement
+        // between writable and read-only regions of the same window.
+        let (accepted, action) = (2 | u32::from(action.is_some()), action.unwrap_or(0));
         self.xconn
             .send_client_msg(target_window, target_window, atoms[XdndStatus] as _, None, [
                 this_window,
@@ -359,5 +365,36 @@ impl Dnd {
         let bytes = self.xconn.get_property(window, atoms[XdndSelection], type_atom)?;
 
         Ok(SelectionReader { type_, data: bytes })
+    }
+}
+
+pub(crate) fn action_atom(atoms: &Atoms, action: DndAction) -> Option<xproto::Atom> {
+    match action {
+        DndAction::Copy => Some(atoms[XdndActionCopy]),
+        DndAction::Move => Some(atoms[XdndActionMove]),
+        _ => None,
+    }
+}
+
+pub(crate) fn atom_action(atoms: &Atoms, atom: xproto::Atom) -> Option<DndAction> {
+    [DndAction::Copy, DndAction::Move]
+        .into_iter()
+        .find(|&action| action_atom(atoms, action) == Some(atom))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_the_target_or_modifier_updates_the_selected_action() {
+        let mut state = DragState { proposed: Some(DndAction::Move), ..Default::default() };
+        assert_eq!(state.selected_action(), None);
+        state.actions = vec![DndAction::Copy, DndAction::Move];
+        assert_eq!(state.selected_action(), Some(DndAction::Move));
+        state.proposed = Some(DndAction::Copy);
+        assert_eq!(state.selected_action(), Some(DndAction::Copy));
+        state.actions.clear();
+        assert_eq!(state.selected_action(), None);
     }
 }

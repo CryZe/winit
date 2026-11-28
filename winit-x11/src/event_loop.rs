@@ -19,7 +19,7 @@ use tracing::warn;
 use winit_common::xkb::Context;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor as CoreCustomCursor, CustomCursorSource};
-use winit_core::data_transfer::{DataTransfer, DataTransferId, TransferType};
+use winit_core::data_transfer::{DataTransfer, DataTransferId, DataTransferSend, TransferType};
 use winit_core::error::{
     CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, TransferError,
 };
@@ -27,8 +27,8 @@ use winit_core::event::{DeviceId, StartCause, WindowEvent};
 use winit_core::event_loop::pump_events::PumpStatus;
 use winit_core::event_loop::{
     ActiveEventLoop as RootActiveEventLoop, AsyncRequestSerial, ControlFlow, DeviceEvents,
-    DndAction, EventLoopProvider, EventLoopProxy as CoreEventLoopProxy, EventLoopProxyProvider,
-    OwnedDisplayHandle as CoreOwnedDisplayHandle,
+    DndAction, DragIcon, EventLoopProvider, EventLoopProxy as CoreEventLoopProxy,
+    EventLoopProxyProvider, OwnedDisplayHandle as CoreOwnedDisplayHandle,
 };
 use winit_core::monitor::MonitorHandle as CoreMonitorHandle;
 use winit_core::window::{Theme, Window as CoreWindow, WindowAttributes, WindowId};
@@ -175,6 +175,8 @@ impl<T> PeekableReceiver<T> {
 pub struct ActiveEventLoop {
     pub(crate) xconn: Arc<XConnection>,
     pub(crate) dnd: RefCell<Dnd>,
+    pub(crate) drag_pointer: Cell<Option<u16>>,
+    pub(crate) drag_source: RefCell<Option<crate::drag_source::Source>>,
     pub(crate) wm_delete_window: xproto::Atom,
     pub(crate) net_wm_ping: xproto::Atom,
     pub(crate) net_wm_sync_request: xproto::Atom,
@@ -365,6 +367,8 @@ impl EventLoop {
         let window_target = ActiveEventLoop {
             ime,
             dnd,
+            drag_source: RefCell::default(),
+            drag_pointer: Cell::new(None),
             root,
             control_flow: Cell::new(ControlFlow::default()),
             exit: Cell::new(None),
@@ -534,7 +538,14 @@ impl EventLoop {
                 },
             };
 
-            min_timeout(control_flow_timeout, timeout)
+            let drag_timeout = self
+                .event_processor
+                .target
+                .drag_source
+                .borrow()
+                .as_ref()
+                .and_then(|drag| drag.remaining(start));
+            min_timeout(min_timeout(control_flow_timeout, timeout), drag_timeout)
         };
 
         self.state.x11_readiness = Readiness::EMPTY;
@@ -590,6 +601,7 @@ impl EventLoop {
 
         // Process all pending events
         self.drain_events(app);
+        self.event_processor.expire_drag(app);
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {
@@ -816,6 +828,24 @@ impl RootActiveEventLoop for ActiveEventLoop {
         self
     }
 
+    fn start_drag(
+        &self,
+        source: WindowId,
+        data: Box<dyn DataTransferSend>,
+        actions: &[DndAction],
+        icon: Option<DragIcon>,
+    ) -> Result<DataTransferId, TransferError> {
+        let mut active = self.drag_source.borrow_mut();
+        if active.is_some() || !self.windows.borrow().contains_key(&source) {
+            return Err(TransferError::Failed);
+        }
+        let drag = crate::drag_source::Source::start(self, source, data, actions, icon)
+            .map_err(|error| os_error!(error))?;
+        let id = drag.id;
+        *active = Some(drag);
+        Ok(id)
+    }
+
     fn data_transfer(&self, id: DataTransferId) -> Result<Box<dyn DataTransfer>, TransferError> {
         let dnd = self.dnd.borrow();
 
@@ -893,8 +923,10 @@ impl RootActiveEventLoop for ActiveEventLoop {
             return Err(TransferError::UnknownTransfer(id));
         }
 
-        state.accepted = !actions.is_empty();
-
+        state.actions.clear();
+        state.actions.extend(
+            actions.iter().copied().filter(|a| matches!(a, DndAction::Copy | DndAction::Move)),
+        );
         Ok(())
     }
 }
