@@ -1,19 +1,18 @@
-use std::ffi::c_uchar;
-use std::slice;
+use std::ptr;
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{AllocAnyThread, ClassType, available, msg_send, sel};
 use objc2_app_kit::{
-    NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition,
-    NSDeviceRGBColorSpace, NSImage,
+    NSBitmapFormat, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage,
 };
 use objc2_foundation::{
     NSData, NSDictionary, NSNumber, NSObject, NSPoint, NSSize, NSString, ns_string,
 };
 use winit_core::cursor::{CursorIcon, CursorImage, CustomCursorProvider, CustomCursorSource};
-use winit_core::error::{CustomCursorError, NotSupportedError, RequestError};
+use winit_core::error::{CustomCursorError, NotSupportedError, OsError, RequestError};
 use winit_core::icon::{Icon, RgbaIcon};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -48,13 +47,17 @@ pub(crate) fn image_from_icon(icon: &Icon) -> Result<Retained<NSImage>, RequestE
         .cast_ref::<RgbaIcon>()
         .ok_or(NotSupportedError::new("Only RGBA icons can be converted to `NSImage`"))?;
 
-    let width = rgba_icon.width();
-    let height = rgba_icon.height();
+    Ok(image_from_rgba(rgba_icon.width(), rgba_icon.height(), rgba_icon.buffer())?)
+}
 
+fn image_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Retained<NSImage>, OsError> {
+    // Winit supplies straight RGBA for icons and cursors. AppKit otherwise assumes the color
+    // channels already include coverage, so pale antialiased edges glow over dark backgrounds.
+    // SAFETY: Null planes ask AppKit to allocate and own the interleaved RGBA8 storage.
     let bitmap = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
-            std::ptr::null_mut::<*mut c_uchar>(),
+            ptr::null_mut(),
             width as isize,
             height as isize,
             8,
@@ -62,14 +65,18 @@ pub(crate) fn image_from_icon(icon: &Icon) -> Result<Retained<NSImage>, RequestE
             true,
             false,
             NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
             width as isize * 4,
             32,
         )
     }.ok_or_else(|| os_error!("Initializing the `NSBitmapImageRep` failed"))?;
 
-    let bitmap_data =
-        unsafe { slice::from_raw_parts_mut(bitmap.bitmapData(), rgba_icon.buffer().len()) };
-    bitmap_data.copy_from_slice(rgba_icon.buffer());
+    let data = bitmap.bitmapData();
+    if data.is_null() || usize::try_from(bitmap.bytesPerPlane()) != Ok(rgba.len()) {
+        return Err(os_error!("Unexpected RGBA bitmap storage"));
+    }
+    // SAFETY: The new bitmap owns the checked number of writable bytes, disjoint from the input.
+    unsafe { ptr::copy_nonoverlapping(rgba.as_ptr(), data, rgba.len()) };
 
     let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(width.into(), height.into()));
     image.addRepresentation(&bitmap);
@@ -80,31 +87,7 @@ pub(crate) fn image_from_icon(icon: &Icon) -> Result<Retained<NSImage>, RequestE
 pub(crate) fn cursor_from_image(
     cursor: &CursorImage,
 ) -> Result<Retained<NSCursor>, CustomCursorError> {
-    let width = cursor.width();
-    let height = cursor.height();
-
-    let bitmap = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut::<*mut c_uchar>(),
-            width as isize,
-            height as isize,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            width as isize * 4,
-            32,
-        )
-    }.ok_or_else(|| os_error!("parent view should be installed in a window"))?;
-    let bitmap_data =
-        unsafe { slice::from_raw_parts_mut(bitmap.bitmapData(), cursor.buffer().len()) };
-    bitmap_data.copy_from_slice(cursor.buffer());
-
-    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(width.into(), height.into()));
-    image.addRepresentation(&bitmap);
-
+    let image = image_from_rgba(cursor.width().into(), cursor.height().into(), cursor.buffer())?;
     let hotspot = NSPoint::new(cursor.hotspot_x() as f64, cursor.hotspot_y() as f64);
 
     Ok(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot))
@@ -399,5 +382,35 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::Move | CursorIcon::AllScroll => webkit_move(),
         CursorIcon::Cell => webkit_cell(),
         _ => default_cursor(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_colors_are_independent_of_alpha() {
+        let coverage = [16, 64, 128, 191, 255];
+        let rgba = coverage.into_iter().flat_map(|alpha| [24, 80, 160, alpha]).collect();
+        let icon = RgbaIcon::new(rgba, coverage.len() as u32, 1).unwrap();
+        let image = image_from_icon(&icon.into()).unwrap();
+        let bitmap =
+            image.representations().objectAtIndex(0).downcast::<NSBitmapImageRep>().unwrap();
+        for (x, alpha) in coverage.into_iter().enumerate() {
+            let color = bitmap.colorAtX_y(x as isize, 0).unwrap();
+            for (component, expected) in [
+                (color.redComponent(), 24),
+                (color.greenComponent(), 80),
+                (color.blueComponent(), 160),
+                (color.alphaComponent(), alpha),
+            ] {
+                assert_eq!(
+                    (component * 255.0).round() as i32,
+                    i32::from(expected),
+                    "alpha {alpha}"
+                );
+            }
+        }
     }
 }
