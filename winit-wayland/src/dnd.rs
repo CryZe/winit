@@ -179,7 +179,8 @@ pub struct MimeType {
 const TEXT_URI_LIST: &str = "text/uri-list";
 // Plaintext
 const TEXT_PLAIN: &str = "text/plain";
-const TEXT_PLAIN_CHARSET_UTF8: &str = "text/plain; charset=utf-8";
+const TEXT_PLAIN_CHARSET_UTF8: &str = "text/plain;charset=utf-8";
+const TEXT_PLAIN_CHARSET_UTF8_SPACED: &str = "text/plain; charset=utf-8";
 // HTML
 const TEXT_HTML: &str = "text/html";
 const TEXT_HTML_CHARSET_UTF8: &str = "text/html; charset=utf-8";
@@ -224,8 +225,11 @@ impl MimeType {
         // Files
         (TEXT_URI_LIST, TypeHint::UriList),
         // Plaintext
-        (TEXT_PLAIN, TypeHint::Plaintext),
+        // Wayland negotiates exact strings. GTK recognizes the unspaced
+        // spelling and may decode an unqualified text/plain as Latin-1.
         (TEXT_PLAIN_CHARSET_UTF8, TypeHint::Plaintext),
+        (TEXT_PLAIN_CHARSET_UTF8_SPACED, TypeHint::Plaintext),
+        (TEXT_PLAIN, TypeHint::Plaintext),
         // HTML
         (TEXT_HTML, TypeHint::Html),
         (TEXT_HTML_CHARSET_UTF8, TypeHint::Html),
@@ -808,6 +812,22 @@ impl DataDeviceHandler for WinitState {
 
         if let Some(offer) = self.dnd_state.receive_drag.take() {
             self.dnd_state.dropped.push((offer, proposed_action.is_some()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_offers_the_interoperable_utf8_type_first() {
+        let offered: Vec<_> =
+            MimeType::from_dyn(&TypeHint::Plaintext).map(|mime| mime.mime).collect();
+        assert_eq!(offered[0].as_ref(), "text/plain;charset=utf-8");
+        for name in ["text/plain;charset=utf-8", "text/plain; charset=utf-8", "text/plain"] {
+            assert!(offered.iter().any(|mime| mime.as_ref() == name));
+            assert_eq!(MimeType::parse(name.into()).hint(), Some(TypeHint::Plaintext));
         }
     }
 }
