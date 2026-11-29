@@ -7,13 +7,17 @@ use std::sync::{Arc, OnceLock};
 use dispatch2::MainThreadBound;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass as _, MainThreadMarker, Message, define_class, msg_send};
+use objc2::{
+    AnyThread, ClassType, DefinedClass as _, MainThreadMarker, Message, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSDragOperation, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
     NSPasteboardTypePNG, NSPasteboardTypeSound, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-    NSPasteboardWriting, NSPasteboardWritingOptions,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSPasteboardWritingOptions,
 };
-use objc2_foundation::{NSArray, NSData, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
+};
 use winit_core::data_transfer::{
     DataTransfer, DataTransferId, DataTransferSend, SendData, TransferType, TypeHint, TypedData,
 };
@@ -266,43 +270,11 @@ impl TypedData for PasteboardValue {
     }
 
     fn try_as_uris(&self) -> io::Result<Vec<String>> {
-        // TODO: We should probably use `readObjects`, need to check how that works.
         if self.type_().hint() != Some(TypeHint::UriList) {
             return Err(io::ErrorKind::InvalidData.into());
         }
 
-        self.pasteboard.ns_pasteboard.get_on_main(|pasteboard| {
-            let Some(items) = pasteboard.pasteboardItems() else {
-                // The pasteboard didn't expose any items, so we try with the deprecated method.
-                #[expect(deprecated)]
-                let property_list = match pasteboard
-                    .propertyListForType(unsafe { objc2_app_kit::NSFilenamesPboardType })
-                {
-                    Some(property_list) => property_list,
-                    None => {
-                        return pasteboard
-                            .stringForType(unsafe { NSPasteboardTypeFileURL })
-                            .map(|ns_str| vec![ns_str.to_string()])
-                            .ok_or_else(|| io::ErrorKind::InvalidData.into());
-                    },
-                };
-
-                let paths = property_list
-                    .downcast::<NSArray>()
-                    .unwrap()
-                    .into_iter()
-                    .map(|file| file.downcast::<NSString>().unwrap().to_string())
-                    .collect();
-
-                return Ok(paths);
-            };
-
-            Ok(items
-                .into_iter()
-                .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
-                .map(|ns_str| ns_str.to_string())
-                .collect())
-        })
+        self.pasteboard.ns_pasteboard.get_on_main(|pasteboard| file_uris(pasteboard))
     }
 
     fn try_as_string(&self) -> io::Result<String> {
@@ -317,6 +289,32 @@ impl TypedData for PasteboardValue {
                 .ok_or_else(|| io::ErrorKind::InvalidData.into())
         })
     }
+}
+
+// Finder supplies file references such as file:///.file/id=..., which identify the file
+// across renames but hide its name from portable callers. Resolve references while the
+// drag is live and return escaped path URLs, as for ordinary file URL offers.
+fn file_uris(pasteboard: &NSPasteboard) -> io::Result<Vec<String>> {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY: AppKit defines this constant as an immutable pasteboard reading option key.
+    let file_urls_only = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
+    let options =
+        NSDictionary::from_slices(&[file_urls_only], &[NSNumber::new_bool(true).as_ref()]);
+    // SAFETY: NSURL implements NSPasteboardReading and the file-URLs-only option takes a
+    // boolean NSNumber. AppKit also converts legacy filename lists through this reader.
+    let urls = unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&options)) }
+        .filter(|urls| !urls.is_empty())
+        .ok_or(io::ErrorKind::InvalidData)?;
+
+    urls.iter()
+        .map(|object| {
+            let url = object.downcast::<NSURL>().map_err(|_| io::ErrorKind::InvalidData)?;
+            let path = url.filePathURL().ok_or(io::ErrorKind::NotFound)?;
+            path.absoluteString()
+                .map(|s| s.to_string())
+                .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -498,3 +496,56 @@ define_class!(
         }
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn read_test_board(write: impl FnOnce(&NSPasteboard)) -> Vec<String> {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        write(&board);
+        let result = file_uris(&board);
+        // SAFETY: This is a private pasteboard created above. releaseGlobally discards its
+        // server-side contents; objc2 omits the binding for the oneway void return type.
+        unsafe {
+            let _: () = msg_send![&*board, releaseGlobally];
+        }
+        result.unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the macOS pasteboard server"]
+    fn finder_file_reference_is_read_as_a_path_url() {
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let url = NSURL::from_file_path(&path).unwrap();
+        let reference = url.fileReferenceURL().unwrap();
+        assert!(reference.isFileReferenceURL());
+
+        // Write the raw representation Finder advertises. Writing the path URL instead
+        // would exercise a different drag source and pass even without resolution.
+        let uris = read_test_board(|board| {
+            // SAFETY: AppKit defines this constant as an immutable pasteboard type.
+            let file_type = unsafe { NSPasteboardTypeFileURL };
+            assert!(board.setString_forType(&reference.absoluteString().unwrap(), file_type));
+        });
+        assert_eq!(uris, [url.absoluteString().unwrap().to_string()]);
+    }
+
+    #[test]
+    #[ignore = "requires the macOS pasteboard server"]
+    fn legacy_filenames_preserve_order_and_url_escaping() {
+        let uris = read_test_board(|board| {
+            let paths = NSArray::from_retained_slice(&[
+                NSString::from_str("/private/tmp/one #%.png"),
+                NSString::from_str("/private/tmp/two.jpg"),
+            ]);
+            // SAFETY: AppKit defines this legacy type for a property list of filename strings.
+            #[expect(deprecated)]
+            let filenames = unsafe { objc2_app_kit::NSFilenamesPboardType };
+            // SAFETY: The array contains only NSString paths, as required for this type.
+            assert!(unsafe { board.setPropertyList_forType(&paths, filenames) });
+        });
+        assert_eq!(uris, ["file:///private/tmp/one%20%23%25.png", "file:///private/tmp/two.jpg"]);
+    }
+}
