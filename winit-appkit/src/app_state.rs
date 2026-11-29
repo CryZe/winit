@@ -17,7 +17,7 @@ use winit_common::event_handler::EventHandler;
 use winit_core::application::ApplicationHandler;
 use winit_core::data_transfer::DataTransferId;
 use winit_core::event::{StartCause, WindowEvent};
-use winit_core::event_loop::{ControlFlow, DndAction};
+use winit_core::event_loop::{ControlFlow, DndAction, EventLoopProxyProvider};
 use winit_core::window::WindowId;
 
 use super::event_loop::{ActiveEventLoop, notify_windows_of_exit, stop_app_immediately};
@@ -36,6 +36,7 @@ pub(super) struct AppState {
     activate_ignoring_other_apps: bool,
     run_loop: MainRunLoop,
     event_loop_proxy: Arc<EventLoopProxy>,
+    proxy_wake: ProxyWake,
     event_handler: EventHandler,
     stop_on_launch: Cell<bool>,
     stop_before_wait: Cell<bool>,
@@ -57,6 +58,33 @@ pub(super) struct AppState {
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
 
+// An application callback can open an AppKit modal panel. Its nested run loop can consume
+// the proxy's CFRunLoopSource while the outer callback still borrows the application.
+// Keep one outstanding wake, just as Core Foundation coalesces signals on the source.
+#[derive(Debug, Default)]
+struct ProxyWake {
+    deferred: Cell<bool>,
+}
+
+impl ProxyWake {
+    fn deliver(&self, handling_event: bool, notify: impl FnOnce()) {
+        if handling_event {
+            self.deferred.set(true);
+        } else {
+            notify();
+        }
+    }
+
+    // Re-signal only after the outer borrow is released. Re-signalling inside the nested
+    // loop would spin for as long as the panel is open. Dispatch via the source so a
+    // wake-up handler opening another panel cannot create a recursive chain of callbacks.
+    fn resume(&self, signal: impl FnOnce()) {
+        if self.deferred.replace(false) {
+            signal();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DragState {
     pub id: DataTransferId,
@@ -76,7 +104,10 @@ impl AppState {
         activate_ignoring_other_apps: bool,
     ) -> Option<Rc<Self>> {
         let event_loop_proxy = Arc::new(EventLoopProxy::new(mtm, move || {
-            Self::get(mtm).with_handler(|app, event_loop| app.proxy_wake_up(event_loop));
+            let state = Self::get(mtm);
+            state.proxy_wake.deliver(state.is_handling_event(), || {
+                state.with_handler(|app, event_loop| app.proxy_wake_up(event_loop));
+            });
         }));
 
         let this = Rc::new(Self {
@@ -88,6 +119,7 @@ impl AppState {
             activate_ignoring_other_apps,
             run_loop: MainRunLoop::get(mtm),
             event_loop_proxy,
+            proxy_wake: ProxyWake::default(),
             event_handler: EventHandler::new(),
             stop_on_launch: Cell::new(false),
             stop_before_wait: Cell::new(false),
@@ -332,6 +364,7 @@ impl AppState {
     ) {
         let event_loop = ActiveEventLoop { app_state: Rc::clone(self), mtm: self.mtm };
         self.event_handler.handle(|app| callback(app, &event_loop));
+        self.proxy_wake.resume(|| self.event_loop_proxy.wake_up());
     }
 
     /// dispatch `NewEvents(Init)` + `Resumed`
@@ -432,4 +465,28 @@ impl AppState {
 /// `Option::min`)
 fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     a.map_or(b, |a_timeout| b.map_or(Some(a_timeout), |b_timeout| Some(a_timeout.min(b_timeout))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProxyWake;
+
+    #[test]
+    fn proxy_wakes_during_a_nested_callback_coalesce_until_it_returns() {
+        let wake = ProxyWake::default();
+        let mut signals = 0;
+        let mut deliveries = 0;
+        wake.deliver(false, || {
+            deliveries += 1;
+            for _ in 0..3 {
+                wake.deliver(true, || panic!("re-entered the application"));
+            }
+        });
+        wake.resume(|| signals += 1);
+        wake.resume(|| panic!("signalled twice for the same batch"));
+        assert_eq!(signals, 1);
+        wake.deliver(false, || deliveries += 1);
+        wake.resume(|| panic!("an ordinary delivery scheduled another wake"));
+        assert_eq!(deliveries, 2);
+    }
 }
